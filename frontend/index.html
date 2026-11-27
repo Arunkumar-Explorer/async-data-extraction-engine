@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Digitap FinTech Sandbox</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800">
+<div class="max-w-6xl mx-auto p-6">
+<h1 class="text-3xl font-bold mb-4">Async Alt-Data Extraction & Webhook Engine</h1>
+<div class="grid grid-cols-4 gap-3 mb-4">
+  <div class="bg-white p-3 rounded shadow text-center"><div class="text-xs text-slate-500">Total Jobs</div><div id="kpi-jobs" class="text-2xl font-bold">0</div></div>
+  <div class="bg-white p-3 rounded shadow text-center"><div class="text-xs text-slate-500">Cache Hit %</div><div id="kpi-cache" class="text-2xl font-bold">0</div></div>
+  <div class="bg-white p-3 rounded shadow text-center"><div class="text-xs text-slate-500">P95 Latency ms</div><div id="kpi-lat" class="text-2xl font-bold">0</div></div>
+  <div class="bg-white p-3 rounded shadow text-center"><div class="text-xs text-slate-500">Webhook Success %</div><div id="kpi-wh" class="text-2xl font-bold">0</div></div>
+</div>
+<div class="grid grid-cols-2 gap-4">
+<div class="bg-white p-4 rounded shadow">
+<h2 class="font-semibold mb-2">Ingestion Panel</h2>
+<select id="preset" class="border p-2 w-full mb-2">
+  <option value="mock://hdfc-salaried-statement">Salaried Bank Statement</option>
+  <option value="mock://sme-gst-cashflow">SME GST Cashflow</option>
+  <option value="mock://tampered-statement-fraud">Tampered Statement Fraud Check</option>
+</select>
+<input id="url" class="border p-2 w-full mb-2" value="mock://hdfc-salaried-statement">
+<input id="idem" class="border p-2 w-full mb-2" placeholder="Idempotency-Key">
+<input id="wh" class="border p-2 w-full mb-2" placeholder="Webhook URL (optional)">
+<div class="flex flex-wrap gap-2">
+<button onclick="runExtract()" class="bg-blue-600 text-white px-3 py-2 rounded">Extract</button>
+<button onclick="testIdem()" class="bg-indigo-600 text-white px-3 py-2 rounded">Test Idempotency Replay</button>
+<button onclick="spam()" class="bg-red-600 text-white px-3 py-2 rounded">Simulate Rate-Limit Burst</button>
+</div>
+<pre id="out" class="mt-3 bg-slate-100 p-2 text-xs overflow-auto max-h-64 whitespace-pre-wrap"></pre>
+</div>
+<div class="bg-white p-4 rounded shadow">
+<h2 class="font-semibold mb-2">Job Inspector</h2>
+<input id="jobid" class="border p-2 w-full mb-2" placeholder="job_id">
+<button onclick="poll()" class="bg-blue-600 text-white px-3 py-2 rounded">Get Job</button>
+<pre id="jobout" class="mt-3 bg-slate-100 p-2 text-xs overflow-auto max-h-64 whitespace-pre-wrap"></pre>
+<div id="tableout" class="mt-3"></div>
+</div>
+<div class="bg-white p-4 rounded shadow">
+<h2 class="font-semibold mb-2">Metrics</h2>
+<button onclick="metrics()" class="bg-blue-600 text-white px-3 py-2 rounded">Refresh</button>
+<pre id="mout" class="mt-3 bg-slate-100 p-2 text-xs overflow-auto max-h-40 whitespace-pre-wrap"></pre>
+</div>
+<div class="bg-white p-4 rounded shadow">
+<h2 class="font-semibold mb-2">Webhooks Received</h2>
+<button onclick="whs()" class="bg-blue-600 text-white px-3 py-2 rounded">Refresh</button>
+<pre id="wout" class="mt-3 bg-slate-100 p-2 text-xs overflow-auto max-h-40 whitespace-pre-wrap"></pre>
+</div>
+</div>
+</div>
+<script>
+const KEY="dtp_live_test_key_99";
+const BASE="";
+function hdr(extra={}){return Object.assign({"Content-Type":"application/json","X-API-Key":KEY},extra);}
+async function safeFetch(url,opts){
+  try{
+    const r=await fetch(url,opts);
+    const text=await r.text();
+    let json=null; try{json=JSON.parse(text);}catch(e){}
+    return {status:r.status,ok:r.ok,headers:r.headers,json,text};
+  }catch(e){return {status:0,error:e.message};}
+}
+async function runExtract(){
+  const body={url:document.getElementById("url").value,webhook_url:document.getElementById("wh").value||null};
+  const idem=document.getElementById("idem").value;
+  const headers=hdr(idem?{"Idempotency-Key":idem}:{});
+  const r=await safeFetch("/api/v1/extract",{method:"POST",headers,body:JSON.stringify(body)});
+  document.getElementById("out").textContent="HTTP "+r.status+"\n"+(r.json?JSON.stringify(r.json,null,2):r.text);
+  if(r.json&&r.json.job_id){document.getElementById("jobid").value=r.json.job_id; pollLoop(r.json.job_id);}
+  metrics(); whs();
+}
+document.getElementById("preset").addEventListener("change",e=>{document.getElementById("url").value=e.target.value;});
+async function poll(){
+  const id=document.getElementById("jobid").value;
+  const r=await safeFetch("/api/v1/jobs/"+id,{headers:hdr()});
+  document.getElementById("jobout").textContent="HTTP "+r.status+"\n"+(r.json?JSON.stringify(r.json,null,2):r.text);
+  if(r.json&&r.json.data&&r.json.data.transactions){
+    let html="<table class='w-full text-xs border'><tr><th>Date</th><th>Desc</th><th>Amt</th><th>Cat</th></tr>";
+    for(const t of r.json.data.transactions){html+=`<tr><td>${t.date}</td><td>${t.description}</td><td>${t.amount}</td><td>${t.category}</td></tr>`;}
+    html+="</table>";
+    document.getElementById("tableout").innerHTML=html;
+  }
+}
+async function pollLoop(id){
+  const iv=setInterval(async()=>{
+    const r=await safeFetch("/api/v1/jobs/"+id,{headers:hdr()});
+    document.getElementById("jobout").textContent="HTTP "+r.status+"\n"+(r.json?JSON.stringify(r.json,null,2):r.text);
+    if(r.json&&["COMPLETED","FAILED","WEBHOOK_DELIVERED"].includes(r.json.status)){clearInterval(iv);metrics();whs();}
+  },500);
+}
+async function metrics(){
+  const r=await safeFetch("/api/v1/metrics",{headers:hdr()});
+  document.getElementById("mout").textContent="HTTP "+r.status+"\n"+(r.json?JSON.stringify(r.json,null,2):r.text);
+  if(r.json){document.getElementById("kpi-jobs").textContent=r.json.total_jobs;document.getElementById("kpi-cache").textContent=(r.json.cache_hit_rate*100).toFixed(1)+"%";document.getElementById("kpi-lat").textContent=r.json.avg_latency_ms.toFixed(1);document.getElementById("kpi-wh").textContent=(r.json.webhook_success_rate*100).toFixed(1)+"%";}
+}
+async function whs(){
+  const r=await safeFetch("/api/v1/webhooks/received");
+  document.getElementById("wout").textContent="HTTP "+r.status+"\n"+(r.json?JSON.stringify(r.json,null,2):r.text);
+  await metrics();
+}
+async function testIdem(){
+  const key="replay-"+Date.now();
+  document.getElementById("idem").value=key;
+  await runExtract();
+  // second
+  const body={url:document.getElementById("url").value,webhook_url:document.getElementById("wh").value||null};
+  const r=await safeFetch("/api/v1/extract",{method:"POST",headers:hdr({"Idempotency-Key":key}),body:JSON.stringify(body)});
+  document.getElementById("out").textContent+="\n\nREPLAY HTTP "+r.status+"\n"+JSON.stringify(r.json,null,2)+"\nX-Idempotent-Replay: "+(r.headers.get("x-idempotent-replay")||"false");
+}
+async function spam(){
+  const body={url:"mock://hdfc-salaried-statement"};
+  const reqs=Array.from({length:20},()=>safeFetch("/api/v1/extract",{method:"POST",headers:hdr(),body:JSON.stringify(body)}));
+  const res=await Promise.allSettled(reqs);
+  let a=0,b=0; for(const r of res){const v=r.value; if(v&&v.status===202)a++; if(v&&v.status===429)b++;}
+  document.getElementById("out").textContent="Spam done: 202="+a+" 429="+b;
+}
+</script>
+</body>
+</html>
